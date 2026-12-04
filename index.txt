@@ -13272,9 +13272,9 @@ async function callModelWithFallback(providerKey, modelId, messages, retryCount 
                 if (_streamMode !== 'detect') return;
                 if (_liveTimer) clearTimeout(_liveTimer);
                 // data paused >160ms -> genuinely live, start emitting now
-                _liveTimer = setTimeout(_goLive, 160);
+                _liveTimer = setTimeout(_goLive, 90);
                 // hard deadline: never hold back a fast live stream for long
-                if (Date.now() - _firstDataAt > 700) _goLive();
+                if (Date.now() - _firstDataAt > 400) _goLive();
             };
 
             // v15: lenient SSE parse - accept both "data: {...}" and
@@ -14901,13 +14901,28 @@ async function _searchAiAnswer(query) {
         '4. If the sources do not cover something, say so plainly instead of guessing.\n' +
         '5. Keep it under 220 words.';
 
+    // v16: stream the overview into the bar - plain text while it arrives,
+    // markdown once it is finished (repainting markdown per token is wasteful)
+    let _lastPaint = 0;
+    const onTok = (full) => {
+        if (!_liveSearch) return;
+        const now = Date.now();
+        if (now - _lastPaint < 90) return;
+        _lastPaint = now;
+        _liveSearch.aiStreaming = true;
+        const el = document.getElementById('searchAiText');
+        if (el) el.textContent = String(full || '');
+        const moreEl = document.getElementById('searchAiMore');
+        if (moreEl) moreEl.style.display = '';
+    };
+
     let spare = { text: '', model: '' };
     for (const m of SEARCH_AI_MODELS) {
         try {
             const r = await callModelWithFallback(m.provider, m.modelId, [
                 { role: 'system', content: sys },
                 { role: 'user', content: 'Question: ' + query + '\n\nSources:\n' + (ctx || '(no sources)') }
-            ], 0, null);
+            ], 0, onTok);
             const text = String((r && r.content) || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
             if (!text) continue;
             // fallback:true means the app's own chain answered with a different
@@ -16857,10 +16872,20 @@ async function runFastMode(fullPrompt, container, chatId) {
             const sys = 'MODE: FAST SEARCH. You receive live results from Wikipedia, TinyFish, YouTube and Keenable. Rules:\n1. Ground every claim in the numbered sources and cite inline as [1], [2].\n2. Be CONCISE: a tight summary first (short paragraphs or bullets), no filler, no long essays.\n3. Include the most relevant YouTube videos at the end as a short list with a one-line reason each.\n4. ONLY if the results are clearly not enough to answer, reply with exactly one line: SEARCH: <a better query> - that runs one final search turn (2 turns max).\n5. Otherwise write the final markdown answer directly.';
             let res2;
             try {
+                // v16: stream the fast answer into the bubble as it is written
+                let _fsLast = 0;
+                const _fsTok = (full) => {
+                    if (state.currentChatId !== chatId) return;
+                    const now = Date.now();
+                    if (now - _fsLast < 90) return;
+                    _fsLast = now;
+                    const el = document.getElementById(`content-${divId}`);
+                    if (el) el.textContent = String(full || '');
+                };
                 res2 = await callModelWithFallback(model.provider, model.modelId, [
                     { role: 'system', content: sys },
                     { role: 'user', content: 'Question: ' + userQ + '\n\nSearch results (turn ' + turn + '):\n' + (ctx || '(no results)') }
-                ], 0, null);
+                ], 0, _fsTok);
             } catch (eCall) {
                 if (turn === 1 && allSources.length) {
                     addTrace('<span class="ml-4 text-red-500">model error (' + escapeHtml(eCall.message || 'unknown') + ')</span>');
