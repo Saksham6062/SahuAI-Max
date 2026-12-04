@@ -6,6 +6,8 @@
     <meta name="description" content="Manthan Agent v15 - Official Saksham Intelligence AI Models Chat - 57+ models, 18+ providers, 65 always-on skills: No-Backend Skill Pack (weather, convert, stocks, places, image gen/search, transparent PNGs, GIFs, charts, diagrams, infographics, file reader, PDF editing, translate, TTS, memory, reminders, heartbeat), SQL Sandbox (real SQLite), PPTD deck studio, Paged.js print-grade PDF, live voice input, vision input (image analysis), transparent image generation, MiniMax-style Plan Mode, 3-tier Deep Research, MCP tools, agent swarm, MP Board examiner, consensus-powered AI, live app previews">
     <meta name="author" content="Saksham Intelligence">
     <title>Manthan Agent v15 - Official Saksham Intelligence AI Models Chat</title>
+    <!-- v17: lets Firefox/Chrome offer "Add Manthan Search" when the page opens -->
+    <link rel="search" type="application/opensearchdescription+xml" title="Manthan Search" href="opensearch.xml">
     
     <!-- PWA Manifest -->
     <link rel="manifest" href="./manifest.json">
@@ -6216,7 +6218,7 @@ body[data-ui-scheme="green"] .message-bubble { max-width: 95%; }
                                      of opening the dedicated picker) -->
                                 <input type="file" id="fileInput" class="hidden" accept=".txt,.pdf,.doc,.docx,.md,.json,.csv,.js,.py,.html,.css,.png,.jpg,.jpeg,.gif,.webp,.svg,.bmp,.wav,.mp3,.webm,.mp4" onchange="handleFileUpload(event)">
                                 <input type="file" id="cameraInput" class="hidden" accept="image/*" capture="environment" onchange="handleFileUpload(event)">
-                                <input type="file" id="imageInput" class="hidden" accept="image/*",.heic,.heif" onchange="handleFileUpload(event)">
+                                <input type="file" id="imageInput" class="hidden" accept="image/*,.heic,.heif" onchange="handleFileUpload(event)">
                                 <input type="file" id="docInput" class="hidden" accept=".txt,.pdf,.doc,.docx,.md,.json,.csv,.js,.py,.html,.css,.xml" onchange="handleFileUpload(event)">
                                 <input type="file" id="videoInput" class="hidden" accept="video/*" onchange="handleVideoUpload(event)">
                                 
@@ -13020,7 +13022,7 @@ async function callModelWithFallback(providerKey, modelId, messages, retryCount 
     }
     
     // File attachment handling
-    if (state.uploadedFileContent && finalMessages[0]?.role !== 'system') {
+    if (state.uploadedFileContent) {
         sysPrompt += `\n\n[ATTACHED FILE CONTENT]:\n${state.uploadedFileContent}\n[END FILE CONTENT]\nAnalyze this file context if relevant.`;
     }
     
@@ -14880,9 +14882,18 @@ const SEARCH_AI_MODELS = [
     { provider: 'nvidia', modelId: 'thinkingmachines/inkling-2-small', key: 'Inkling 2 Small' }
 ];
 
+// v17: EVERY search gets its own bubble ids. Before this, two searches in a
+// row shared "liveSearchResults" / "searchAiBar"; getElementById always
+// returned the FIRST bubble, so the new results painted into the old bubble
+// and the previous answer looked replaced.
+const _searchStates = Object.create(null);
+let _liveSearchKey = null;
+
+function _searchEl(key, name) { return document.getElementById(name + '-' + key); }
+
 /** v15: the AI Overview for a search - generated on every search, not on expand.
  *  Nemotron 3.5 Super first, Inkling 2 Small as the fallback. */
-async function _searchAiAnswer(query) {
+async function _searchAiAnswer(query, key) {
     const FAST_ENG = ['wikipedia', 'tinyfish', 'youtube', 'keenable'];
     const FAST_LIM = { wikipedia: 20, tinyfish: 5, youtube: 10, keenable: 40 };
     let sources = [];
@@ -14899,20 +14910,30 @@ async function _searchAiAnswer(query) {
         '2. Ground every factual claim in the numbered sources and cite them inline like [1], [2].\n' +
         '3. Bold the key terms. No preamble, no "based on the search results", no closing offer to help.\n' +
         '4. If the sources do not cover something, say so plainly instead of guessing.\n' +
-        '5. Keep it under 220 words.';
+        '5. Keep it under 220 words.\n' +
+        '6. If the user attached an image or a file, answer about THAT first and say what you can see in it.';
 
-    // v16: stream the overview into the bar - plain text while it arrives,
-    // markdown once it is finished (repainting markdown per token is wasteful)
+    // v17: attachments reach the overview too (search mode used to drop them)
+    let ask = 'Question: ' + query + '\n\nSources:\n' + (ctx || '(no sources)');
+    const _fileTxt = state.uploadedFileContent;
+    if (_fileTxt) ask += '\n\n[ATTACHED FILE]\n' + String(_fileTxt).slice(0, 20000) + '\n[END ATTACHED FILE]';
+    const _img = state.uploadedImageBase64;
+    const userMsg = _img
+        ? { role: 'user', content: [ { type: 'text', text: ask }, { type: 'image_url', image_url: { url: _img } } ] }
+        : { role: 'user', content: ask };
+
+    // stream the overview into this bubble's bar
     let _lastPaint = 0;
     const onTok = (full) => {
-        if (!_liveSearch) return;
+        const st = _searchStates[key];
+        if (!st) return;
         const now = Date.now();
         if (now - _lastPaint < 90) return;
         _lastPaint = now;
-        _liveSearch.aiStreaming = true;
-        const el = document.getElementById('searchAiText');
+        st.aiStreaming = true;
+        const el = _searchEl(key, 'searchAiText');
         if (el) el.textContent = String(full || '');
-        const moreEl = document.getElementById('searchAiMore');
+        const moreEl = _searchEl(key, 'searchAiMore');
         if (moreEl) moreEl.style.display = '';
     };
 
@@ -14921,12 +14942,10 @@ async function _searchAiAnswer(query) {
         try {
             const r = await callModelWithFallback(m.provider, m.modelId, [
                 { role: 'system', content: sys },
-                { role: 'user', content: 'Question: ' + query + '\n\nSources:\n' + (ctx || '(no sources)') }
+                userMsg
             ], 0, onTok);
             const text = String((r && r.content) || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
             if (!text) continue;
-            // fallback:true means the app's own chain answered with a different
-            // model - keep it as a spare and still try the intended next model
             if (!r.fallback) return { text: text, model: m.key, sources: sources };
             if (!spare.text) spare = { text: text, model: 'Fallback model' };
         } catch (e) { /* try the next model */ }
@@ -14934,52 +14953,53 @@ async function _searchAiAnswer(query) {
     return { text: spare.text, model: spare.model, sources: sources };
 }
 
-function _aiBarHtml() {
+function _aiBarHtml(key) {
     return `
-        <div class="ai-bar" id="searchAiBar">
+        <div class="ai-bar" id="searchAiBar-${key}">
             <div class="ai-bar-head">
                 <i class="fas fa-wand-magic-sparkles"></i>
                 <span>AI Overview</span>
-                <span class="ai-bar-model" id="searchAiModel"></span>
+                <span class="ai-bar-model" id="searchAiModel-${key}"></span>
             </div>
-            <div class="ai-bar-body collapsed" id="searchAiBody">
-                <div class="ai-bar-text" id="searchAiText">
+            <div class="ai-bar-body collapsed" id="searchAiBody-${key}">
+                <div class="ai-bar-text" id="searchAiText-${key}">
                     <span class="text-[var(--text-secondary)] text-xs"><i class="fas fa-circle-notch animate-spin"></i> Writing the overview…</span>
                 </div>
             </div>
-            <button type="button" class="ai-bar-more" id="searchAiMore" onclick="expandSearchAi()">
+            <button type="button" class="ai-bar-more" id="searchAiMore-${key}" onclick="expandSearchAi('${key}')">
                 <span>Show more</span> <i class="fas fa-chevron-down"></i>
             </button>
         </div>`;
 }
 
-/** open the overview and switch the tab to AI Mode */
-function expandSearchAi() {
-    if (!_liveSearch) return;
-    const expanded = !!_liveSearch.aiExpanded;
-    _liveSearch.aiExpanded = !expanded;
-    if (!expanded) _liveSearch.tab = 'ai';
-    _searchPaint();
+/** open the overview and switch this search's tab to AI Mode */
+function expandSearchAi(key) {
+    const st = _searchStates[key || _liveSearchKey];
+    if (!st) return;
+    st.aiExpanded = !st.aiExpanded;
+    if (st.aiExpanded) st.tab = 'ai';
+    _searchPaint(st);
 }
 
 async function runSearchEngineMode(query, container, chatId) {
+    const key = 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
     const wrap = document.createElement('div');
     wrap.className = 'message-container message-assistant';
     wrap.innerHTML = `
-        <div class="message-bubble">
+        <div class="message-bubble" data-key="${key}">
             <div class="sahu-websearch-head"><i class="fas fa-magnifying-glass"></i>
                 <span>Results for &ldquo;${escapeHtml(query)}&rdquo;</span></div>
             <div class="search-tabs">
-                <button type="button" class="search-tab" data-tab="ai" onclick="setSearchTab('ai')"><img class="hawk-img" src="data:image/png;base64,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" alt=""> AI Mode</button>
-                <button type="button" class="search-tab active" data-tab="all" onclick="setSearchTab('all')">All</button>
-                <button type="button" class="search-tab" data-tab="image" onclick="setSearchTab('image')">Images</button>
-                <button type="button" class="search-tab" data-tab="video" onclick="setSearchTab('video')">Videos</button>
-                <button type="button" class="search-tab" data-tab="web" onclick="setSearchTab('web')">Web</button>
+                <button type="button" class="search-tab" data-tab="ai" onclick="setSearchTab('ai','${key}')"><img class="hawk-img" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAADAFBMVEWWa0+iYiOtpZ6gk41rZmSdblSTbS2HbVjanSqslWnUrYrv35hiNB7b08lwXTlrYk1vXla2jBqwimzJdDLLtlHOrGTEs5EjHR4rIBwdGBctHBQ/P0BwOB2HLQGXVi7JqDf03iH16FwoLkFnPylBP0BAPkB9VT6BfoGtlTuzjTahg2DAeifc0mgAAAAtFw4RBgNLJxZUNilxRTE4IhpnOyZGLCMjDQQpJyWOVTbXxrRrNhrm2ckXFhbLuac2JySpiW3x5NaRZkyGSivIqozjya65pZIcEQ369/OzlHewmoZDHQs4NTLTtZjp07ru6uXc08t2V0dbMRz6xg+vd1OHW0SXdVj4tweUemioaUWag2+sZThZQjdGOzV7UjvVy8L0pwaNRRhoKwtLSEVEOjROSEVZVlPHmXI5NDOMOQdURDhvWUrLaAMxKiinWizLo3z91RJFOTVMODDSdgDvlwP91ylqTEFxWUw5MzNPRkZkWE+0VQRQOTFrZFixglxSSEVuVUnpigQoIx5sRzSOZUzGuar95TIvJyVzYVVraGOpSAFGNzFMQztZQze7s644NDJKODFmRzVtRzSJVzKteAWvpJfGhVghHhtUQTtxRzKaYzeGZlCMaFHWiAjDimTTxbM1KSYzKCVcVlV1YldxZ2SOVjWTi4Oke2KyqaMyKSZSSEV0QBdmSTd5dXCPVTCCenOqmoryyC02MzJcRDh0VDuSVgeRhHfiwJwtKShZQjdkTUF6UztqVEuOZ1GNeWuOioWXiYSblI2wZgijlonDekc8MzMyN0hTRkJdVU9mHABlTkVqVUxzbmiJVDCPdmSJg3uPiIO3cDmthge8q5jIXAXNvKrKwrnmdgDz10v21nP85kc6MzE1MjFdUzheWFdhSThoTkF6Uzt6ZFh5YVNtaWl0cm6GTiuFWUKIaTaBaliUe2ybk4q3mDeyrabRpAfJqk/zuCT84xD95rX99DX++kn+8dcfHyAfICAoGxcmHiA2JR1CLSRCLiVXQjpQRkVNSk5UUlSfNrTLAAABAHRSTlOh2qvb395ibt+T9vfP0zc0mf3U+qfdqhNSnsgiof+woezr+3FEncD/d4N0vr4A/v7+/v7+/v7+Cv3+/v0C/vz+/v3+/vz+/v7+/v0Q/vz9/f7+/v79/f38/v78+yv7/v39/BoYKyb/K/0uT/4o/P7+Uqz9/v39b/n7NP3OM/9Uj/sKsLOy+2z7Nv5vGVX+UZFrkXT7kP8GiM77cZL5/8+r0P9p+8tt//yObf1PR7VPjfltd0r8av1NrW9xx9GRW/5u+nf/0feoRP+wr0uHq1aK/vyi/cyv/PT++pCuI2ozk4pOrY481NVQT8KNjIv9//39//z9/wUFyv8xp8vInNKGw4ytcgAAIs9JREFUeNrtfQd421aytdP79t3X+9//n8DFBUiAIFgAihSLxCKSokR1WbJly3LvPS6xndhOHMfpvfdeNpuebO+9917e7r4tr/yvn7kAVRI7lmzJT/k+IY5J0bI4596ZM2fmDuh5vrf4NW8OwByAOQBzAOYAzAGYAzAHYA7AHIAZu6xFa623MAB97bWmc/FbF8ADP2Ksd/9b1oXm72BSxvyx9VYF8KwmSczk89+iQay/PyPDfnPJuJes2Q8g+10vYjsVCfYzdumo9Z2H+BWzHsC3uUc5+1U5wDSNXeL9QefjCsuYi2Y7gOvNvg+I1b6clh/2X+6+vnAFQzj0XjHbY+ADLGNkyf4Vsme/Ti8vWaEGAsw0brBmOYArWKZ3Gx4vu1XGemtMEv6z5BZJFtF8yJrlLHQFk0yOJe+MwP4iV4T/e+YXTedZa5bT6BWSpGlbfb5FEi5FKxL/LLwlKRMazdT2z/Y88KwkF81Nlu8+mK8qin9NJ0IBqx8gLpXUhbM9kS2WZGYquu9SKSkxRZEiA/olYvUZ51pxhT7bM3GnKjPNPGhdivVniir988BjWH0Ry5qmLJ/1UmJAgf3Fe+Ez5P6K0r7tj+QkQaEvLtfrqXj5jmvvnD8bAeibZFVT/7H/n4X7K8p6Raad0AzbLnd1iqpGX75CkaRMn6PPNgD6xT79OUSqqp5xi1hzvyIlXfs554WtFll/ya1SIBDIMHNk0Wxzocuu+4BvG6xlUrUjICkc9E+ur+IZovdS3Wct/PqtXjiYzlnzZ1sM/JT3ZhcxiflZh0L2I37F6nPuGPZa3Vpyb6RuvWkah/TZFsQP875tg4rgTXIfv8ooC/gVbpfsnR9ZeAmciTIBMrHGHWfrrGOhAZ5xvreJFh7rToSjeFHMC9X2b/wxzA8QsGJRYUxbe/Gso9H+cqAv+nyAlzlpnwJ83vV9AoKVT0piWzSOaNYu12dfHtCrUh+vZroqsF+Bz9iKpBQKHBBYUhgvSEkhSIeyszGRnacyVmC8C4YaC5ridyt+u2oTAtd415k0g3fs108+E3dePe32f4+DPIsSvF+1o4VCVCuno9Gqzcl0FQGNC+7TdUWWZLTls7JZXb9Yn2+dEIDrjf8/7QmgKoP8iSJhLB6UVEM4Hi0zd+HhOIZtlKuLYfYfXHrJ5Zsu/GN/EbLU1HZcfQIAnuXakml3oIjEAmS+y/NaKhwORhU3gXW4GPbcsecb/4gNkelCJqZ8Z95pTR3AEs5cAPp3dkyXK/10j0yllqoh8QawFYpfkmE9hQCurq4uxbVbDohEQLb3mWbvyM7Ja6FDozXECoX5SVJZmxjXp6n9E5XE8pcVWVZdV5Jllk5RFFMYi10Zu5DING46bcZ+a9JBfIVZbyktAS34B0gzqtMGYF6HUDylsuymMWFuOpxORytdCnNJiKm07kwRiQGZ2Lhz8RSkhN4lbfLQXoMf1IEdeEyVlB3TYv7V76gIkzmXAl22RkQEa6vBYLzCGZQEXeAgQPN7tnNNuaZzSl2J5VxSXB+yPog807XIp0fgsdMCQP8fJVUm/sRS21EtAN7BM1mVIiQiyiIOOggCt8sU07w871l9qpn4UkisZ9y3g+HcGPAtVyW/9v56cbS/88TXf2cXp7anFEDsFhTyIb8XsVIqahfW8A7oioJdhvX2gp03bMieyAnNh2Huc+IvLolIfqUw4EO5F1FXiD1Zrvi1O094/XcaGtlv4jeyWSlzvxe0gUJTqgIAQMAVURuo6//1Y5f+4fL9+lEy2JsD+BgA8IUeAFXRllgRxJX0cbL/31SJGWtPFMBaQ6w/N2XqdzJUAaobsapkN6Wjtk12ezviJgBAyzBt044rHjjaXhzLhSLQt2K9vwXL/coSeBIeyYUew/vxcvYE7d9gc0YFikFMw52ArFLe8hPlKBVbuD4u+nL0Gk1jffffecVk88BWvwQeoO++3Q/fUe7bGqGGAQAspCfGthN1ILusiYzKkZ80B5HM7QKsdvMtEllhjeAg739G1/iEMOlMvJDIXyMzt9Iz5XEXwApBShGFn2gMr9VQ9GI1TZhuOsL3VV7PujKLVgsdnpBQuFsXox4oChym2ddn9j40SQD6epjNDUSBDh+NaDup5edXNlkEJKLS3mSXb9s/9Q0A98P5EUUjTgYgBJ2q4oKN1YZUxS4XyHDQv0EMit+MmuOY3OkdqZXOeuD4MeAh3Oan2N1hYS+IoMv/FqGHQv+mCB78l/qsa+CtpaluxGLbQAmPxZdMA0AcTSIq5SJx+RmzSUkUCmW7YFMKAJMadskwSkc+W6ttqe28fmAyQXzN424FwMFDCt/vsyIUX7wQUZMRP1/rF/lGz27CRvDS/KnZb/2MiwqABcyaKhcdEx7E4TUo54WH+1VVklwVRKwkKUxBOW849rvOma9Ptr1+jeIu68f85DP2fN8HJZjOOeGI+NdEVGzAvw6K8rvr+1PcgPllregGo8Pq5QAcSDQfoOoq0HJrgIbgJMeIVAaLXvg3i/RJAnhc6hD8v5DDLxXjx9YlEkFh+LF4VJAV/OyOAtnvVxZONYS5JjjF1GRZM8QxJPIA1l+lpWcVe09hzRoviMfoJyA6K6bzgD4pAJ2KtGahuwUqVpvP2wqhrqiyv0PRmNIVwYsqxxrhfVfo+vIdz83TJx/Chia5LgSBTHkMS3T33WURA4iA1N2FQp2DNP56FmWmMalTSr0DnkMNbdAP+btjg9EcFLA2N5SuMgpVP1cokhVl7TUKqtfS4skCuB7Kk9yGmX0a+U8SjkKHGbQD4iQJ79ShCflMSkITJMpN5l0ZdpTW6FFoFKot4v8wMu1Boju/xnhbybAVXquVjJKtgNdKSiSCNNexXjQxK5NNyv1325Cd8HoTTORw4f+jmkGQEfm+VwQAgW0YbZxfZzgORw4we4d679QnA8Ai2aZ0LNd990KjMK6ZxkjbkQrIuM1eYHeV2hbQnmBpJEnswzWT3YAbbKx7QHaD2KQSEk6SVEXMUktI9FQIhOxqO4a1aqvVjhx57d2vfbbWVnvoiUkWNDqJByzwkv5bZQYW0wzu1LaUDL9mNkXbDGeBzdvsm0qIBemfkNOy1uSCYH6lrDASNRkmCCggCcdRiR5UUhQdCv0ncoIqYlf0LMzetvf+dPHiRbo++YJmQHEXd9NzqqQZ13FthDuOU4OINu5uQwjYCxbcdBPWKiIagdc8V/jOYuv4OWAnORDsZ7yIKBBSWnClWhCpV1xuO0jENPFSQFTOmb4/7ZxiPbDwVheBmpQlwzA0xwEDGQYyAG8De9rnt/nxZuXSEWyLRMRaPn4gb7C7GLUgMkABGcRkcp6IQOBGrYqvKYAZiQo/Ra0oigXm+3dMsSLTv66Q5qE3UGuOmeHU8DN4RNHaFHjXdZqkODedv6CNiwyKlx8/LoVWDJHDiNIzJhc9FdHFFf7veY14EfUv+NOl0Ixkmm7mMPQpthYXbsL6wDJJLmKVA/y6LomVsAcAEMFeqH6+AMEBwUThoiidx49ggyhdDsB7YJUXqEKNUk4R3uOmZKw6GMIhEVos4nudPqFF501tB77TOf8HBXJxA2SDLCDX4EkGopkcqY1HkMwMv8q18pabjhxpM7Qda988kjttauLKAZn6oYE60bi1pIK8GPF6EV4jjk74ajXDMRyzz6719vYaI2unBMBaUbx2XroKIi5RY6DWhpQCD1VUTRMpRtUQDNREKJVskvNJie188xxsIxUShxIBMU3IOKXuQly0pJFaWN2TXAy1Uqn0Ws1YeuS12g2XTbGopyNb1gGDjTZjBBKCg45UyWBJiDoegQUGVyMRrWYAkSAj56zFb7IH70AKYIJVhEMX3WUm+kySB9nkQSo5k+oWkwGPQ7uuX3T79QPZ+dbU2+v6+yk6I0lqOjkcW6sSG3HFoJMgVcFaMQ6C8qta6chNJWwKMucNx3qfxeUy7M+Q+Saq+dHs6/4uRTqIh+hN3C7oKAYpc+Fxu8rHbu4ejIgfRHGFSNA0FUSnIL78dICLrUBC0FTqGbUZ4FuYUawtOkYKA4PCfBHCzGt7iozsF4kgorjdOPpxHgRPhoJznfknDMD3D8tXiKpUTRZNP8ozFeTpZ1QAIitoDsNuoLxvQ6LWDCWJnTIGjr6Zz5chEJjpngZoYFGTIoFY1C/OwigHROhbNMVdfAEhQzAyvc9bJwyAusjXV2yDCj/ISA1JH1wHBsUeI+qwDYyISQUbffYIZB5y7M6jCbudtkbaGespPEiS62FKUoIKL1VQqCqeiYJBHAUAMmN9fSMnNTeqK17rW8LiILtA/0CgisqGTnWRnk3oR2UEdavdhp1wbjhKFWNzCgA2xvx1rvS66gwkyoR0ELNOigh37AIkX29v7UrfyQDwdV7LMmLJ8A6j75Gk02jq9UKuAxVErwqZpNHxyvMbXv8TbrepYU4+I2aXzPsZEx40KqbBogqtv0tACBOF2ijYhb4+Y94Dnb6TA+CzOg/tKDsac/daVUdbZnB6asxqVHRTr+41UHkyKfGPZ1+XwQzNpF5cQHSjWZF5K4+yyWvqMt7lMpAIXvo+LiBkek87vkac1BmZbl2t+6zs5aPGCxjUN2AUHGYyqWqOwrhDQoxPaN10lrs0nnH7uDDNNM3AqFLG33cPhDnNBbn8422CyQ2qYWr69AAYBfKMZzz5kNgPetQ0EwIDGUmB3EChM15aLyq3FUUPlwphU4y/4bHo9SO8NJCkAwLFPZihaQnAy5gQEiPH9f+pH3Trt4w/uhL2q/Tm8CLIOwMZD5x+7aJx/gOfoQgg2idady12z5RUtU5GUNIqjayITXD3AP5//QbftAPw/f29rv/LkjwOBha36JC0pgEHv3aWVfcfjoo041YvlIVRFtX7zWMhQL0Jl0TF0AqeUcpmvedM8rhtqu3Ne+tNb3IkvP26ZORftnUoUGs29fZ5h5//2G2Cgz/BU9QKxbdRKSlciGlFzfWgCKUBRAHlMNX9kUW1norZUEmfGQBU89Pbkg0dkT/6wZnPDFiXi5GMsm2Ub1pg4FfpXdvO2XADrb8jOsvU4KeRpXq1Lo0KIVoE6FDVC183BUsU7CPzZmgHfPq/kEBCXfPYwFbd9yDW6aBSuOOlOxhSM4SF1qa1lUwDOhv6TnRv68Hq5oL6V4KY3PpljBJkbwMytdq87EwB8OmqtO7MMw9mfQ9mff14m73ducbG7tuqBaXQpiklQ6sxw+7qgopqK0K9iU4ELM+Igpi5J2OqX/XSmOrOa5HtdLQkgtjs3TnpE6ATGbfZdl+WehxW1pe9ymc9mG/ElW/MK8oahcoGzS6RwEcFKo4lWH3qjYkuCcpEN4b9fi8bqEypF8TMRcB6T/PNHABrLwwfxOOgz/r5wz7r4Rw2IJ8/AAMiknAjA+mMQQM6pCjdk7r6xIZwHtd3kl4EjNYx3uwH62Ws96wZA2DtxeJnB7O672LLdxXhOJ3sD+Zv61i/HooCCokG4HjJqbEADRsKGeFlgrEA8NrnybHTL9F0JL0kmYbz7sUzBWCQTjqx/nuz+gZf/8uWz7oL9sdC5EW5PX5FdG8NAwLa9FrLATFxQqtfDwBZnGR4ISx5oxFi8SnZ4S9dd/0UDk6mBEDHwmd1fdDSEb661Y+X9sZyjbl8jqJgnTs/AHUHfUqubAoCpQ1wC0h3nb3kJdVLgtEIIDdCDmO9xlRGSqYCILuXQPiyFpwI79H/4tt1/TP5UKyx0bWfLFQ4opQqeNlE6eUUXf0jUIxqH9d/RgOAuZsgIkDUMbXOmQGg97te9Gndp9+Vzb74xdNjeWKgUIy8KH3mHesjKAlUlycZ81a73mDw3EdQjTQWAO7ZzBgCpLDe2sUzAgBuA+ax+gcHfdnT83fdnI+R8+dywXA+l+sO46t71pHjaO4tbCYT59geA4muf32kQ1XHxrGEiBBDT7QhCBOjdtoi30wAyNL6W7qeHex/MXxPN4zGBftD+VAudE8in8vfAVvhDSp5vpQRQ7dC/ngE4ynoOgpp3FCWl4/p8Hto52WWbyYAUMRaCF/fD3+4KxwNxnKxHLgzn0ME5PCQix2IuOvMRTqSveQqjhjrHiJqmDEqTcpqXdNSXVak1h3rbZua/ZMG0C+CQPcNnHFGtdpNXh/qFgSUD4eDgkXvWeeOYaH+9Eb5mNAPcv1OHtd9pHGOJNW1g3tyRu2WyYrQqQLQwTz65n7fQIfS0Q7Lc42x7nw+Hwzfk0iHCU4u1pi/TSQk5oCIPOKElwdGEQTkcVM0pCYiSUnIC/coNZDhbUPGyJW+mQBAp0g6rsEzi/yl7hD8J5TvDifCFL+5GAFJJKoR0Rk3mUlbULfVc5GA96z+mrsHEUlN0iGT16nLPH/lJxdbMwIgC+/Zq/d/piCf1hUOxfK5WIjsD+ZjABKEEwXTqjAsQ7145hiiP+VBCEhMmtAQkkVDRRpFojIvkE9kJG9yAAYfOePlT1/VHpEOn7YFiw8XymPNw93BRDSdSCS64VLdSMR+SS1mqOiifhGMrM8LSKxONgH3BbD/GBw3a4hjyeyMAbjgK/EzOL1Fe7CpG6EbPJBuT2Phu4PBYAhMSvFMISBpotOCdJpRA+Nc3i2ex/pxEk2wjXmVZAIxG6pZMwXgvL/6bc8rTx6+rppOfe5XuVAw0V6lpU+n4T3YiQQ9rxZEAnO0kRqMMThj0oSgrXuOWj8coLuVPOcBedVGaiMPzJQLffOC3S2tLa09ra2fO/zeULi9vVqttqfS5D9iI7rvuc2Ta0SFpsNApqiGzddDcCMhIhK0B6cewMXvPfHEt30zBeB9X/vlk79saWl55+femb6nHVcV/0ejUax8OB8+AFrNryejVJhC5YDGhJaQxrm5PMY/QJAcGzHQxHkwO+EhtskA2HzB37W0tLa2Hj48bLS3v+tTiz/yws9SUThROtHenginD0DT5ekuYOpimYamaSOMWu/sjV5UX3tpNCdIVDlkTEOfQQDv+d2yZctaVx2+cdj+1Ee82c2BM9LRKNwHcZBWOvbsqa53lYRRNLmJbFzUHG5qfCwhyMmJvjRalmUcw+l1PuCbOQD6V7ABPT2vrDxt6zias06Pp+BD7QeC+eoYWTKvD4qExh2TOc4b9yA5PsURs7Lbz7lhsTWTAFYjfletHL5y4ptYn2lCEFc70sHYbV6/itEkjejhFumIiI2e2E1EkPRGzFSvm3JSM/2TAGCd27pq1Y0b3yBS9GB4TzoYkde1J9zbN8ElpiQ5hAD5WBJBwJmijVYC8mgp753NiPSlWTMMwPe/e7Zv3/jnb3ybvbvapUS7F5UQYxlxLiSYMUM1veEUNW5Kmib5JyLwsllAccw+Zh7yzTSAb/Z8eeVDR9tn6+d++Q4xFCP8H8tPWg6pgIuWFqk6blB2pllXusO8wxVH67yJaGXD/od+9F1rxgH4zv7yjUf3U+u+ekuETlGZOIqBH8kqnUaqAlWGDtikiMJowHjPf0SANpI96B5FrvCd/DU5KXHl9mN1au7johXizhDQeSBzSRI+pFFMK4UyTSXSCYYfZUG/vvzyW2ig+eP0p52nDIDv7J8c609uZ5lixl1p5CP3hMWNA+aATct3l+w2m0tJP92oEdg0RgHLt03LzWknfy/l41omk8GKm6iq3O5ahopJWeBAOuMON9qUpKR00dH4t3zTfJ08AGsxC6BczLgTEHJA3KAn7l6TxSQTTSvwMg1agFIlZWDWAfD5tmpiEkUM08j1QQ4ieYVGrwwapKfpHFkCFNPOzj4AvkU8I3lsWm+oCGbSaK5IjOAaTtLvp5v+peI2a/YB8OnXZiRxECNEptuLk8UHK3Ax/gYEqBH8KGM4026ffQCs/UxQqDhKcluG2Ahe5lyMQNMQtMGTKtwIm8CMztkGQN+meTeCye6wmCjdFVp5TVEMug3GcbigJe4H/bf1zzIAL2iSd45EfSy3HY2INTRxh7+m0FQL1B1NddGkn8SunT+rACw22OhNa6O9OLlouB9QAPv9QOBoJPmS4hbQQrlLn0UAFrUVxwR/YFT12zZMV9xBaE0r0rh9kvroUlLj6fDpswfAYNuEqquOQC3RIKN7X60GZcq5XJ/woFuHcw/OFgBXn2WgYJFfXzfKdhs5UIS2gGlFqvBFLeYmCZWlGx+eHQCsT4mJuDeUjWrJ0cStMBG/IlGvwlHrBY0IBCka/Lk+CwBYn2rjfnFGFwhMAFAhD9LEHZF+6GrTKaoiudGgjlTgEEbpYHizdaoBXPb6RVt8k+HXpDduQEfJXsO9W8vpjElziqM1Jb43ka6m29vDsZuf0k8hAP2y//W1v/zJhEW7vazRGWm9ez4GYEuUsjD2BoUMAYCiG49PCYUT4UpXNNh40UnvwiQBbD7vPV9ZvaylteUvxonJDVFO94p4DdpxFFrYUqb7wPx0lxYktGhOjJuWluV0LhEM20YlFcyF7tJPAYCBX/3271pbWlpXtbY++os6hHPKRPERMU46Yf3VBSX6HAL39jb3KqoTGrxKMB/O59srlUo62Bi7qn+mAXziwIcOt/TcuH14Y09Pa8ujf/E2WrStZXIS/4RGp5uOK22GIu5rVmn1/WLQekJ3VOLtiXA4FIpWotFovKGx8fTNM9mZ8z14T0R+snXlnw1lzI3D21tbl7U8+ovNV1335P33s4h3ADYukUl8i11es0akMGpMwH2k0RgevfOZDnZCsRT1uFNNwVjjRS9mZwzA4BmSHNk4PPLdh4b+7KMf3bdxuGfZsmWrVyMkDvulicsfkFjgrJJdUAwu7qcS04jUJCpO2CJZ3hMMhhPpcD6dThECOqnNfWmvPjMAfhBJbs2efaXus/7PvI1PvvPcR1evbnGvja+zX2bspWqK7kpxs7DK3AEOzsafNlHRzBLBfCzR1Z6A+dFUKt4UDIVijaG/3Xzx9AOw/l32Puzw7N1fW7179zJxVtDa09qzcuNQ34QPUMjwar4xahQUrH9E3FTizuI6ymiVg0fexVmgGsyHconynmqUnCgVj4eDDc2xxsbc327WpxtA5FaPdX7ds6ylp6dn1aqVK1uX9Qx/Yd/QEBsLzYCa6UrnGtNcbIA/QuHtcqzkGLKkiH4XV6FIo2AfRHE+lktU7Cic6G4AEBAamkOEYYM1rS50yx/S729/z+rW6w63DA9v3DfUt7KlZdVQb69QaJL42IdAplhIpxsbG6MFHgGHdkTESK/b5GKlPUo7l7qYrEA6SdV0NJVIROPdsVA0WkU4w4viTU3xcDjY3HBBAzBc9PL8aQSw5CCp/q/9ZetKlX35tEN/PtRHAG68cNHV2W8pkko1mMakNS+108REVOtQlDWIXzHzgV8anRGkUtV2WnfOqtGK3Q4GSocTlWo81J1KRcGocThROCiu5oann24IxWJfGpw+GqUNvcu+sXUj+9EnEcrfvnJkuLXlXKI9a+Dja5lyFgtz+0BOzM1VISHWKPR5I34x5S7TZxgwLHJ7lI7V7Eo6HY0CQDgeTFUq0XAaPEQI4guWNgVheCgUam6gKxR7eDqlxJ8c+Ou+7cNv93zzbcM9Lef+gauQfN+/4KtNjQfCYu6sMa11lNdwmoIYG7CWnMILcXh6Kl2JVuH86UoqQcsejqaq0XYbr9MX4fjSeJiWPteYC5H9sZutaQTwmdvk4hc+OVpFrmpp7fG89G1/tXvZo1/9vWt/Y5XbSM8R95Yw5v4K8BduPz2egJ3tlXTUrjalo2nkYFidTrfjhUqU9iAoIGATCEOs+dXNe61p3AH9juSt4z4X4eyeltU3AoD19rPfuxv5ADLpq78RG8Du10xxV5535sSoCubZ7FNkbSJlw+W7KvEEYamksQ/paCJVKZVKaREB8CT4EWHIXfTDaRVz+nr54Pjjgt77V/5fPP7id79FTmhZBYHU0rL6K1/9za9+CZ5VvGksz4kUqZr1bQgG4/D8aCWRLhmVhCCeKG0DYFEm2JKOi7mLJkBoahAZ4UvzpxNAJDk+RQ6s+xB7Ahov9bllrau2r+wdXkUib1nLstW7Vy+7kebnxQyNO8zaZa/FDwjT8oJ54P4VA4ufgOunBQrxlIgUqU1AaDq/wU0IL05jDNwrj/NI/R3rIgt9vo90n8l6WoeHhvqG9m18ZeXKlt2kj1pW7uuDdk4KADR3cO059DGBj4S64xS35DUVu5IKw53gU6l0CQhSibgg0jw4KBSkLWh4Gp7UuGv6bgLSpdHjFGvg3yPSM9iGA+tlafv20+58aN/QRz869OSvd68mkbFqeF8ftUmZ6h19c4uwfyIWgmQLJ7YkCEG0VIluiUKSRuNg1XQqHY43xRfEm7pDoVwsFAw3NDc3NzQ1xL6kTxcA38HH6s/+2wdv/QbQWGeslyPmF0ayPuuy8145/Oju1aSQWlq/vG/IvXNOzKIUJO0MdwVCuWATwjSaggqF+inZpagwPZFOucks3LR0KWk60GhM0Gioufn3r05fTWy97umf3Cavy14sbiL+ye7fkcLr6Rm+cXXrxj9dvJ4ms8j+ZKZauNCLxV25EAAEyVPCyASpKBIAfoemQHSjrHF5VKhSMU7+yK6bQze/77KZa6v8R1Ly2uTfbFlFsxTbh/cNbV/d8oruGzwz4n5AosQ+vKH+uRl3xULhYL47DlPDTQiFVLQE44EhTUKOqhqKYGSCZpEJcqfrlm5NXxC/8frvsvfPS7zt0ZbP9ras2rivLzO0ChID7zowsEkp0K2K/B2+v/e+vz8Ua0CUhhfEqZaJYt2jpfMRu3CncBPFsEAQBI0iD0BSxHZNZyI7yvX1pAiw7P/b3bqKS8PDh9YaQ0MrW1t+Lfi2c+33GfsZOzR2pGfdHGuGgwQXkGoLp1Jg1S3YDSz+FqKnJkIA8iQaJRaNxWK79BkF8Iwkfv7ZLbt7Nvb1blzk8108/5NfwBY84XHVtZfrZ47/AKK7iF5CIUq23cEmhELT+aU4yThsASA1pRaEQUKhhiai0WAQBdquGXUha5348S8UVvYMP9TvLpZeg84+t34f38KJ/3CM3tDcAKmDTItQCMaXkoiONlF+i8aFjliwFKUxyCfY1CBINNR41Yz2RoV1A90fkravrI9bWef2IDUfSwI8EoNQzhOAYD7ftIBsj6Zo7eMp2pRgeOlSkqPQosgAIeFHm2e8O336/5SlfafVnTW7fXtrS8+xAPSD2EPN5CChYD64lII5vgUSKNy0YAEISmg5gSCGNIYYCDXErpppANmXIsnlYx/7o797n2kOH7PBc1WsOfZFEjrQC/m4G8xbwt3d8CVXRoQFi8L22Kf7X97VHLtgxndg4Xr53gndav+H1h3732uwPh8LZTfDj5CV8+E4rXoTnAhrDxkRJB2EPaDmBBYfq3B1/4wGsbiWR5ITRk6y69ev+4c3CfwNOsm6hoZYLBhcSrEQJCcSCJpcBEsRwfjj2Bcn25g4OQB6UppA1vet+6eDx/1Lu5qfhpsAQHOwG4kN7OkioAzcHIw3gaxiscZPnCoA4z1+SSR5y/FXbrMoeZEQYGkoT+oB/p+PLyUhh2QXbyAni11knQoAvkvksR3QPxyJXDKZt32qOdgMZfR0QwgIwD3CeyAiEMA54s9mQtD44CkBoEcuGfPwhQsn1xW0Xm0GEQ2+TKIfAdCAcBYI4P5EQa8+AldqiO06Nces+mMn0tl/qvn3sO/zQNBMrawmkKgbFVQH3OUb/Hwo9pvPnxoAJ3j1v0qfWCq8HbzZQKcdsViYGCgUC9L9phs2ZGc1AI91d8FVmp8GDIQB6L/Bjd/BqfyM/9p/BcW6CknrPIRCs+il3Dz4vhAgbXjrAPBZD978sO+pGIhH+H/W92nIoMveQgDc62GovEFSSjBd37vX95YD4Ms+8hQS3BdvnrG7mE6RP83QId/svuYAzAGYAzAHYA7AHIA5AHMA5gDMAZgDMAdgDsB/1fWfw0Emeofrn5gAAAAASUVORK5CYII=" alt=""> AI Mode</button>
+                <button type="button" class="search-tab active" data-tab="all" onclick="setSearchTab('all','${key}')">All</button>
+                <button type="button" class="search-tab" data-tab="image" onclick="setSearchTab('image','${key}')">Images</button>
+                <button type="button" class="search-tab" data-tab="video" onclick="setSearchTab('video','${key}')">Videos</button>
+                <button type="button" class="search-tab" data-tab="web" onclick="setSearchTab('web','${key}')">Web</button>
             </div>
-            ${_aiBarHtml()}
-            <div class="discovery-grid" id="liveSearchResults" style="display:grid">
+            ${_aiBarHtml(key)}
+            <div class="discovery-grid" id="lsr-${key}" style="display:grid">
                 <div class="col-span-full text-xs text-[var(--text-secondary)]" style="padding:1rem 0">
-                    <i class="fas fa-circle-notch animate-spin"></i> Searching the web, photos and videos…
+                    <i class="fas fa-circle-notch animate-spin"></i> Searching the web, images and videos…
                 </div>
             </div>
         </div>`;
@@ -14989,40 +15009,40 @@ async function runSearchEngineMode(query, container, chatId) {
     }
 
     const seen = new Set();
-    _liveSearch = { query: query, seen: seen, results: [], round: 0, busy: false, tab: 'all',
-                    aiExpanded: false, aiText: '', aiModel: '', aiSources: [] };
+    const st = { key: key, query: query, seen: seen, results: [], round: 0, busy: false, tab: 'all',
+                 aiExpanded: false, aiText: '', aiModel: '', aiSources: [], aiTimedOut: false };
+    _searchStates[key] = st;
+    _liveSearch = st;
+    _liveSearchKey = key;
 
     // the overview is written in parallel with the card search
-    const aiPromise = _searchAiAnswer(query).then(res => {
-        if (!_liveSearch || _liveSearch.query !== query) return res;
-        _liveSearch.aiText = res.text;
-        _liveSearch.aiModel = res.model;
-        _liveSearch.aiSources = res.sources;
-        _liveSearch.aiTimedOut = !res.text;
-        _searchPaint();
+    const aiPromise = _searchAiAnswer(query, key).then(res => {
+        const s2 = _searchStates[key];
+        if (!s2) return res;
+        s2.aiText = res.text;
+        s2.aiModel = res.model;
+        s2.aiSources = res.sources;
+        s2.aiTimedOut = !res.text;
+        _searchPaint(s2);
         return res;
     }).catch(() => null);
 
-    // never leave the reader staring at a spinner: after 45s say so and offer
-    // a retry, while the request keeps running in the background
     setTimeout(() => {
-        if (!_liveSearch || _liveSearch.query !== query) return;
-        if (!_liveSearch.aiText && !_liveSearch.aiTimedOut) {
-            _liveSearch.aiTimedOut = true;
-            _searchPaint();
-        }
+        const s2 = _searchStates[key];
+        if (!s2) return;
+        if (!s2.aiText && !s2.aiTimedOut) { s2.aiTimedOut = true; _searchPaint(s2); }
     }, 45000);
 
-    const paintPartial = () => { _searchPaint(); };
+    const paintPartial = () => { _searchPaint(st); };
     try {
         const first = await searchForQuery(query, 40, paintPartial, seen, 0, 'all');
-        _liveSearch.results = first.slice();
+        st.results = first.slice();
     } catch (e) {}
-    _searchPaint();
+    _searchPaint(st);
     if (container) container.scrollTop = container.scrollHeight;
 
-    const msg = { role: 'assistant', content: '', searchResults: _liveSearch.results.slice(), query: query,
-                  aiAnswer: '', aiModel: '', timestamp: Date.now() };
+    const msg = { role: 'assistant', content: '', searchResults: st.results.slice(), query: query,
+                  aiAnswer: '', aiModel: '', timestamp: Date.now(), searchKey: key };
     state.messages.push(msg);
     const chat = state.chatHistory.find(c => c.id === state.currentChatId);
     if (chat) chat.messages.push(msg);
@@ -15037,7 +15057,7 @@ async function runSearchEngineMode(query, container, chatId) {
     });
 
     try { renderChatHistory(); } catch (e) {}
-    if (!_liveSearch.results.length && typeof showToast === 'function') showToast('No results — try different words', 'error');
+    if (!st.results.length && typeof showToast === 'function') showToast('No results — try different words', 'error');
 }
 
 function toggleSavedAi(sid, btn) {
@@ -15051,25 +15071,23 @@ function toggleSavedAi(sid, btn) {
     }
 }
 
-async function retrySearchAi() {
-    const st = _liveSearch;
+async function retrySearchAi(key) {
+    const st = _searchStates[key || _liveSearchKey];
     if (!st) return;
     st.aiText = ''; st.aiTimedOut = false;
-    _searchPaint();
-    const res = await _searchAiAnswer(st.query);
+    _searchPaint(st);
+    const res = await _searchAiAnswer(st.query, st.key);
     st.aiText = res.text; st.aiModel = res.model; st.aiSources = res.sources;
     st.aiTimedOut = !res.text;
-    _searchPaint();
+    _searchPaint(st);
 }
 
 function _searchTabFilter(list, tab) {
-    // v15: Photos shows every result that carries a picture - the image
+    // v18: Images shows every result that carries a picture - the image
     // engines AND web/news results whose page had an og:image
     if (tab === 'image') {
         const withPic = list.filter(r => r && (r.thumbnail || _thumbCache.get(r.link)) && r.type !== 'video');
         if (withPic.length) return withPic;
-        // v15 (adapted): nothing with a picture yet - fall back to the web
-        // results, whose cards carry the image placeholders
         return list.filter(r => r && (!r.type || r.type === 'web'));
     }
     if (tab === 'video') return list.filter(r => r && r.type === 'video');
@@ -15077,9 +15095,6 @@ function _searchTabFilter(list, tab) {
     return list;
 }
 
-// v15: a result's own picture. Wikimedia/Openverse/YouTube hand us an image
-// URL in their API; everyone else only has it on the page itself, so we read
-// the page's og:image / twitter:image through the same keyless proxy chain.
 const THUMB_PROXIES = [
     (u) => u,
     (u) => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
@@ -15180,16 +15195,19 @@ let _liveSearch = null;
     schedule(400);
 })();
 
-function _searchMoreBtnHtml(n) {
-    return `<button type="button" class="discovery-refresh" id="liveSearchMoreBtn" onclick="loadMoreSearchResults()">
+function _searchMoreBtnHtml(n, key) {
+    return `<button type="button" class="discovery-refresh" id="liveSearchMoreBtn-${key || ''}" onclick="loadMoreSearchResults('${key || ''}')">
         <i class="fas fa-plus"></i> Load more results · ${n} shown
     </button>`;
 }
 
-function _searchPaint() {
-    const st = _liveSearch;
-    const box = document.getElementById('liveSearchResults');
-    if (!st || !box) return;
+function _searchPaint(stArg) {
+    const st = stArg || _liveSearch;
+    if (!st) return;
+    const key = st.key;
+    const box = _searchEl(key, 'lsr');
+    if (!box) return;
+    const _tabs = () => document.querySelectorAll(`[data-key="${key}"] .search-tab`);
 
     const list = _searchTabFilter(st.results, st.tab);
 
@@ -15197,16 +15215,15 @@ function _searchPaint() {
     if (st.tab === 'ai') {
         box.style.display = 'none';
         box.innerHTML = '';
-        document.querySelectorAll('.search-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === st.tab));
-        if (window._sahuKickThumbs) { try { window._sahuKickThumbs(); } catch (e) {} }
-        const barOnly = document.getElementById('searchAiBar');
+        _tabs().forEach(b => b.classList.toggle('active', b.dataset.tab === st.tab));
+        const barOnly = _searchEl(key, 'searchAiBar');
         if (barOnly) {
             barOnly.style.display = '';
-            const bodyEl = document.getElementById('searchAiBody');
+            const bodyEl = _searchEl(key, 'searchAiBody');
             if (bodyEl) bodyEl.classList.remove('collapsed');
-            const moreEl = document.getElementById('searchAiMore');
+            const moreEl = _searchEl(key, 'searchAiMore');
             if (moreEl) moreEl.style.display = 'none';
-            const txtEl = document.getElementById('searchAiText');
+            const txtEl = _searchEl(key, 'searchAiText');
             if (txtEl && st.aiText) txtEl.innerHTML = formatMarkdown(st.aiText, st.aiSources || []);
         }
         return;
@@ -15221,40 +15238,39 @@ function _searchPaint() {
         box.classList.remove('image-wall');
         body = list.map(r => _discoveryCard(r, { noThumb: true })).join('');
     } else {
-        // All: every result as a card, each with its picture when it has one
         box.classList.remove('image-wall');
         body = list.map(r => _discoveryCard(r)).join('');
     }
     box.innerHTML = (list.length && body)
-        ? body + _searchMoreBtnHtml(list.length)
+        ? body + _searchMoreBtnHtml(list.length, key)
         : `<div class="col-span-full text-xs text-[var(--text-secondary)]" style="padding:1rem 0">
-               Nothing in this tab yet. <button type="button" class="discovery-refresh" style="display:inline-flex;margin-left:.5rem" onclick="loadMoreSearchResults()">Fetch some</button>
+               Nothing in this tab yet. <button type="button" class="discovery-refresh" style="display:inline-flex;margin-left:.5rem" onclick="loadMoreSearchResults('${key}')">Fetch some</button>
            </div>`;
 
-    document.querySelectorAll('.search-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === st.tab));
+    _tabs().forEach(b => b.classList.toggle('active', b.dataset.tab === st.tab));
     if (window._sahuKickThumbs) { try { window._sahuKickThumbs(); } catch (e) {} }
 
     // AI Overview bar
-    const bar = document.getElementById('searchAiBar');
+    const bar = _searchEl(key, 'searchAiBar');
     if (bar) {
         bar.style.display = (st.tab === 'image' || st.tab === 'video') ? 'none' : '';
-        const body = document.getElementById('searchAiBody');
-        const txt = document.getElementById('searchAiText');
-        const model = document.getElementById('searchAiModel');
-        const more = document.getElementById('searchAiMore');
+        const bodyEl = _searchEl(key, 'searchAiBody');
+        const txt = _searchEl(key, 'searchAiText');
+        const model = _searchEl(key, 'searchAiModel');
+        const more = _searchEl(key, 'searchAiMore');
         if (txt) {
             if (st.aiText) {
                 txt.innerHTML = formatMarkdown(st.aiText, st.aiSources || []);
             } else if (st.aiTimedOut) {
                 txt.innerHTML = '<span class="text-[var(--text-secondary)] text-xs">The overview is taking too long.</span> ' +
-                    '<button type="button" class="discovery-refresh" style="display:inline-flex;margin-left:.5rem" onclick="retrySearchAi()">Try again</button>';
+                    `<button type="button" class="discovery-refresh" style="display:inline-flex;margin-left:.5rem" onclick="retrySearchAi('${key}')">Try again</button>`;
             } else {
                 txt.innerHTML = '<span class="text-[var(--text-secondary)] text-xs"><i class="fas fa-circle-notch animate-spin"></i> Writing the overview…</span>';
             }
         }
         if (model) model.textContent = st.aiModel || '';
         const expanded = (st.tab === 'ai') ? true : !!st.aiExpanded;
-        if (body) body.classList.toggle('collapsed', !expanded);
+        if (bodyEl) bodyEl.classList.toggle('collapsed', !expanded);
         if (more) {
             more.style.display = st.aiText ? '' : 'none';
             more.innerHTML = expanded
@@ -15264,27 +15280,26 @@ function _searchPaint() {
     }
 }
 
-function setSearchTab(tab) {
-    if (!_liveSearch) return;
-    _liveSearch.tab = tab;
-    if (tab === 'ai') _liveSearch.aiExpanded = true;
-    _searchPaint();
-    if (tab !== 'ai' && !_searchTabFilter(_liveSearch.results, tab).length) loadMoreSearchResults();
+function setSearchTab(tab, key) {
+    const st = _searchStates[key || _liveSearchKey];
+    if (!st) return;
+    st.tab = tab;
+    if (tab === 'ai') st.aiExpanded = true;
+    _searchPaint(st);
+    if (tab !== 'ai' && !_searchTabFilter(st.results, tab).length) loadMoreSearchResults(st.key);
 }
 
-async function loadMoreSearchResults() {
-    const st = _liveSearch;
+async function loadMoreSearchResults(key) {
+    const st = _searchStates[key || _liveSearchKey];
     if (!st || st.busy) return;
-    const box = document.getElementById('liveSearchResults');
+    const box = _searchEl(st.key, 'lsr');
     if (!box) return;
     st.busy = true;
     st.round++;
-    const btn = document.getElementById('liveSearchMoreBtn');
+    const btn = document.getElementById('liveSearchMoreBtn-' + st.key);
     if (btn) btn.innerHTML = '<i class="fas fa-circle-notch animate-spin"></i> Loading more…';
 
     const variants = [' news', ' latest', ' update', ' explained', ' review', ' analysis'];
-    // every tab rotates the wording, otherwise "load more" just re-asks the
-    // same question and the engine hands back the same results
     const q = st.query + variants[st.round % variants.length];
 
     let more = [];
@@ -15292,10 +15307,10 @@ async function loadMoreSearchResults() {
     const fresh = more.filter(r => r && r.link && !st.results.some(x => x.link === r.link));
 
     st.results = st.results.concat(fresh);
-    _searchPaint();
+    _searchPaint(st);
 
     try {
-        const msg = state.messages.slice().reverse().find(m => m && m.searchResults);
+        const msg = state.messages.slice().reverse().find(m => m && m.searchKey === st.key);
         if (msg) { msg.searchResults = st.results.slice(); persistChatHistory(); }
     } catch (e) {}
 
@@ -20370,6 +20385,28 @@ window.downloadDocx = downloadDocx;
  * Set mode via the Perplexity-style toggle switch
  * @param {string} mode - 'standard' or 'search'
  */
+// v17: deep link from a browser search bar - /index.html?q=QUERY[&mode=search]
+// (Firefox / Chrome custom search engine). Fills the box and sends it.
+(function () {
+    try {
+        const params = new URLSearchParams(location.search);
+        const q = params.get('q') || params.get('query') || params.get('search') || params.get('text');
+        if (!q) return;
+        const wantMode = (params.get('mode') || '').toLowerCase();
+        const go = () => {
+            const inp = document.getElementById('userInput');
+            if (!inp) return;
+            if (wantMode === 'search' || wantMode === 's' || params.has('search')) {
+                try { setModeToggle('search'); } catch (e) {}
+            }
+            inp.value = q;
+            try { sendMessage(); } catch (e) {}
+        };
+        if (document.readyState === 'complete') setTimeout(go, 900);
+        else window.addEventListener('load', () => setTimeout(go, 900));
+    } catch (e) {}
+})();
+
 function setModeToggle(mode) {
     const chatBtn = document.getElementById('modeChatBtn');
     const searchBtn = document.getElementById('modeSearchBtn');
